@@ -177,6 +177,10 @@ async function init() {
   renderSettings(settings);
   renderStats(stats);
   renderStatus(status);
+
+  // Show version from manifest
+  document.getElementById("ext-version").textContent =
+    `v${chrome.runtime.getManifest().version}`;
 }
 
 init();
