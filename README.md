@@ -10,7 +10,7 @@ A Chrome extension that overlays **Letterboxd community ratings** on every movie
 
 ## Features
 
-- **Instant badges** — Color-coded rating pills appear automatically on every movie poster
+- **Instant badges** — Color-coded rating pills in the top-right corner of every movie poster (click one to open the film on Letterboxd)
   - 🟢 **Green** — 4.0 and above
   - 🟠 **Orange** — 3.0–3.9
   - 🟡 **Amber** — 2.0–2.9
@@ -18,7 +18,9 @@ A Chrome extension that overlays **Letterboxd community ratings** on every movie
 
 - **Hover detail card** — Hover any badge to see title, year, star rating, rating count, and a direct Letterboxd link
 
-- **Smart disambiguation** — Uses a multi-step matching system (JustWatch slug → TMDB ID → Letterboxd search) to always show the right film's rating, even for common names like "Race" or "Titanic"
+- **Exact matching** — Each tile is identified through JustWatch's own title data (TMDB ID), and a Letterboxd page is only used when its TMDB ID is the same film. Common names like "Race", "Titanic" or "Obsession" get the right film's rating, or no badge, never a wrong one
+
+- **Every JustWatch locale** — Works on /us/, /uk/, /in/, /de/Film/ and other country sites; TV shows are skipped automatically
 
 - **Min. rating filter** — Slider in the popup to hide badges below a score you set (e.g. only show ≥ 3.5)
 
@@ -59,18 +61,17 @@ A Chrome extension that overlays **Letterboxd community ratings** on every movie
 ```
 JustWatch page loads
         ↓
-Content script detects movie tiles (IntersectionObserver)
-        ↓
-Extracts title + year from URL slug (e.g. /movie/iron-man)
+Content script finds poster tiles (.title-poster) as they near the viewport
         ↓
 Background worker checks local cache
         ↓ (cache miss)
-Strategy 1: JW slug → letterboxd.com/film/{slug}/ (only if year in slug)
-Strategy 2: TMDB API → letterboxd.com/tmdb/{id}    (primary for common names)
-Strategy 3: Base slug with year verification
-Strategy 4: Letterboxd search (popularity-ranked fallback)
+JustWatch's own API: tile URL → Movie/Show, title, year, TMDB ID
         ↓
-Result cached locally + badge injected on tile
+Candidate Letterboxd slugs: title, title-year, JW slug, title-year±1
+        ↓
+letterboxd.com/film/{slug}/ accepted only if its TMDB ID matches
+        ↓
+Result cached locally + badge placed in the poster's top-right corner
 ```
 
 ---
@@ -82,10 +83,10 @@ letterboxd ratings for JustWatch/
 ├── manifest.json
 ├── background/
 │   ├── background.js     # Service worker — handles messages, cache TTL
-│   ├── letterboxd.js     # 4-strategy Letterboxd rating fetcher
+│   ├── letterboxd.js     # Letterboxd film lookup (TMDB-verified) + page parser
 │   └── cache.js          # chrome.storage.local TTL wrapper
 ├── content/
-│   └── content.js        # Badge injection + hover card + IntersectionObserver
+│   └── content.js        # Tile detection, JustWatch title lookup, badge + hover card
 ├── ui/
 │   └── styles.css        # Badge + hover card styles
 ├── popup/
@@ -114,7 +115,7 @@ letterboxd ratings for JustWatch/
 
 ## Privacy
 
-This extension does not collect any personal data. See the full [Privacy Policy](https://gist.github.com/unironic-sujal/6b6e92b7237a58f62cdf75ab24108c2a).
+This extension does not collect any personal data. It only requests public pages: JustWatch's title API (to identify the movie on each tile), Letterboxd film pages, and, as a fallback, TMDB search. See the full [Privacy Policy](https://gist.github.com/unironic-sujal/6b6e92b7237a58f62cdf75ab24108c2a).
 
 ---
 

@@ -44,7 +44,10 @@ async function saveSettings(settings) {
 async function loadCacheStats() {
   return new Promise((resolve) => {
     chrome.storage.local.get(null, (items) => {
-      const keys   = Object.keys(items).filter((k) => k.startsWith("lb:jw:"));
+      // Count films we actually have a rating for (misses are cached too)
+      const keys   = Object.keys(items).filter(
+        (k) => k.startsWith("lb:jw:v2:") && items[k]?.data?.rating != null
+      );
       const cached = keys.length;
 
       const todayStart = new Date();
@@ -153,7 +156,7 @@ ratingSlider.addEventListener("input", async () => {
 
 clearBtn.addEventListener("click", async () => {
   const items = await new Promise((res) => chrome.storage.local.get(null, res));
-  const keysToRemove = Object.keys(items).filter((k) => k.startsWith("lb:jw:") || k.startsWith("lb:"));
+  const keysToRemove = Object.keys(items).filter((k) => k.startsWith("lb:"));
   await new Promise((res) => chrome.storage.local.remove(keysToRemove, res));
 
   clearBtn.textContent = "Cache cleared ✓";

@@ -1,30 +1,37 @@
 /**
  * cache.js — chrome.storage.local TTL wrapper
- * TTL is now dynamic — read from user settings in background.js and passed in.
- * Default fallback is 7 days if no TTL is provided.
+ *
+ * Rated films live for the user's chosen TTL (passed in by background.js).
+ * Misses and films without a Letterboxd rating yet are re-checked after a day,
+ * so new releases pick up their rating and lookups aren't repeated on every visit.
  */
 
-const DEFAULT_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const CACHE_PREFIX = "lb:jw:v2:";
+const DEFAULT_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const UNRATED_TTL_MS       = 24 * 60 * 60 * 1000;
 
+/** @returns {Promise<{hit: boolean, data: object|null}>} */
 export async function getCached(key, ttlMs = DEFAULT_CACHE_TTL_MS) {
-  return new Promise((resolve) => {
-    chrome.storage.local.get(key, (result) => {
-      const entry = result[key];
-      if (!entry) return resolve(null);
-      if (Date.now() - entry.timestamp > ttlMs) {
-        chrome.storage.local.remove(key);
-        return resolve(null);
-      }
-      resolve(entry.data);
-    });
-  });
+  const fullKey = CACHE_PREFIX + key;
+  const result = await chrome.storage.local.get(fullKey);
+  const entry = result[fullKey];
+  if (!entry) return { hit: false, data: null };
+
+  const ttl = entry.data?.rating != null ? ttlMs : Math.min(ttlMs, UNRATED_TTL_MS);
+  if (Date.now() - entry.timestamp > ttl) {
+    chrome.storage.local.remove(fullKey);
+    return { hit: false, data: null };
+  }
+  return { hit: true, data: entry.data ?? null };
 }
 
 export async function setCached(key, data) {
-  return new Promise((resolve) => {
-    chrome.storage.local.set(
-      { [key]: { data, timestamp: Date.now() } },
-      resolve
-    );
-  });
+  await chrome.storage.local.set({ [CACHE_PREFIX + key]: { data: data ?? null, timestamp: Date.now() } });
+}
+
+/** Removes cache entries written by older versions of the extension. */
+export async function purgeLegacyCache() {
+  const items = await chrome.storage.local.get(null);
+  const stale = Object.keys(items).filter((k) => k.startsWith("lb:") && !k.startsWith(CACHE_PREFIX));
+  if (stale.length) await chrome.storage.local.remove(stale);
 }
