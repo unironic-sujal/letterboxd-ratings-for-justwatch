@@ -5,8 +5,6 @@
    (Same visual language as "Know Your Movie" for Prime Video)
    ═══════════════════════════════════════════════════════════════════ */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
-
 /* ── CSS Custom Properties ───────────────────────────────────────── */
 :root {
   --kym-green:      #00e054;
@@ -15,7 +13,7 @@
   --kym-bg:         rgba(20, 24, 28, 0.97);
   --kym-text:       #e5e5e5;
   --kym-text-dim:   rgba(255, 255, 255, 0.45);
-  --kym-font:       'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --kym-font:       -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
 }
 
 /* ══════════════════════════════════════════════════════════════════
@@ -24,10 +22,17 @@
    ══════════════════════════════════════════════════════════════════ */
 
 .kym-badge {
+  /* Lives inside JustWatch's .title-poster box (position: relative).
+     Top-right is the free corner: the bookmark ribbon is top-left, the
+     price/free tag bottom-left, JW's own badges and the Top-10 "Watch Now"
+     button sit along the bottom. */
   position: absolute;
-  bottom: 6px;
-  left: 6px;
-  z-index: 99999;
+  top: 6px;
+  inset-inline-end: 6px;
+  /* Above the poster image and ribbon (z-index 2), but in the page's normal
+     stacking order: never above JW's sticky header or menus. */
+  z-index: 3;
+  box-sizing: border-box;
 
   display: flex;
   align-items: center;
@@ -39,16 +44,29 @@
   border-radius: 5px;
 
   font-family: var(--kym-font);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 800;
+  font-variant-numeric: tabular-nums;
   color: #0a1a0f;
   letter-spacing: -0.2px;
   line-height: 1;
 
-  pointer-events: none;
+  cursor: pointer;
   user-select: none;
+  -webkit-user-select: none;
 
-  animation: kym-in 0.2s ease-out both;
+  animation: kym-in 0.2s ease-out backwards;
+  transition: transform 0.12s ease, filter 0.12s ease;
+}
+
+.kym-badge:hover {
+  transform: scale(1.08);
+  filter: brightness(1.08);
+}
+
+/* When JustWatch shows its availability badge (top-right), step below it */
+.title-poster:has(.title-poster__availability-badge) > .kym-badge {
+  top: 40px;
 }
 
 /* ── Rating color tiers ───────────────────────────────────────── */
@@ -84,7 +102,9 @@
    ══════════════════════════════════════════════════════════════════ */
 
 .kym-hover-card {
+  position: fixed;
   z-index: 2147483647;
+  box-sizing: border-box;
 
   background: #14181c;
   border: 1px solid #2c3440;

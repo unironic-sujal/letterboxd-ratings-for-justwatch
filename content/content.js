@@ -1,15 +1,20 @@
 /**
  * content.js — Letterboxd Ratings for JustWatch
  *
- * Scans all visible JustWatch movie tiles and injects Letterboxd rating badges.
- * Tiles that scroll into view are handled by IntersectionObserver.
- * TV shows are filtered out via URL path (/tv-show/ vs /movie/).
+ * Finds JustWatch poster tiles and puts a Letterboxd rating badge on each movie.
  *
- * Disambiguation improvements over the Prime Video version:
- *  • jwSlug extracted from href (e.g. "race-2007") is passed to background
- *    for direct Letterboxd slug matching — no ambiguity for named films.
- *  • Year extracted from href slug (e.g. "-2007") is flagged as `yearFromUrl`
- *    so TMDB uses strict (exact) year filtering instead of ±1 tolerance.
+ * Matching, most to least exact:
+ *  1. Ask JustWatch's own GraphQL API (the one the site itself uses) what the
+ *     tile's URL points to. It answers with the title type (Movie / Show), the
+ *     title, original title, year and TMDB id. The background worker then only
+ *     accepts a Letterboxd page whose TMDB id is the same film.
+ *     Works for every locale (/us/movie/, /de/Film/ …).
+ *  2. If that API is unavailable, fall back to the URL slug + poster title,
+ *     verified by year instead.
+ *
+ * Placement: the badge goes inside the tile's `.title-poster` element, which is
+ * the poster box itself (position: relative, overflow: hidden), so it can never
+ * drift outside the poster whatever the surrounding layout does.
  */
 
 // ── Global guard: suppress "Extension context invalidated" errors ──────────
@@ -24,13 +29,14 @@ window.addEventListener("unhandledrejection", (event) => {
   }
 }, { capture: true });
 
-(async () => {
-  const PROCESSED = "data-lbjw-done";
-  const inFlight  = new Map();
+(() => {
+  const KEY_ATTR = "lbjwKey";            // host.dataset.lbjwKey = title path being shown
+  const JW_GRAPHQL = "https://apis.justwatch.com/graphql";
+  const TV_SEGMENTS = new Set(["tv-show", "tv-shows", "serie", "series", "serien", "séries", "show"]);
+
   let dead = false;
 
-  // ── Settings (all toggles + minRating filter) ──────────────────────────
-  // Loaded once at startup; kept in-sync via chrome.storage.onChanged.
+  // ── Settings ────────────────────────────────────────────────────────────
 
   let settings = {
     enabled:       true,
@@ -39,70 +45,55 @@ window.addEventListener("unhandledrejection", (event) => {
     minRating:     0,
   };
 
-  function loadSettings() {
-    chrome.storage.local.get("lbjw_settings", (result) => {
-      settings = { ...settings, ...(result?.lbjw_settings ?? {}) };
-      applyAllSettings();
-    });
-  }
-
-  /**
-   * Called whenever settings change.
-   * • enabled=false   → hide every badge, close any open hover card, block new scans
-   * • showBadge=false → hide .kym-badge but leave hover card wiring intact
-   * • showHoverCard   → checked at mouseenter time — no DOM changes needed here
-   * • minRating       → hide badges below threshold
-   */
-  function applyAllSettings() {
-    const { enabled, showBadge, minRating: mr } = settings;
-
-    document.querySelectorAll(".kym-badge").forEach((badge) => {
-      if (!enabled || !showBadge) {
-        badge.style.display = "none";
-      } else {
-        const r = parseFloat(badge.dataset.rating ?? "0");
-        badge.style.display = (mr > 0 && r < mr) ? "none" : "";
-      }
-    });
-
-    // Remove any visible hover card if extension or hover is disabled
-    if (!enabled) {
-      document.querySelector(".kym-hover-card")?.remove();
-    }
-  }
-
-  // Live-update when user changes any setting in the popup
-  chrome.storage.onChanged.addListener((changes) => {
-    if (changes["lbjw_settings"]) {
-      settings = { ...settings, ...(changes["lbjw_settings"].newValue ?? {}) };
-      applyAllSettings();
-    }
+  chrome.storage.local.get("lbjw_settings", (result) => {
+    settings = { ...settings, ...(result?.lbjw_settings ?? {}) };
+    applyAllSettings();
+    scan();
   });
 
-  loadSettings();
+  chrome.storage.onChanged.addListener((changes) => {
+    if (!changes["lbjw_settings"]) return;
+    const wasEnabled = settings.enabled;
+    settings = { ...settings, ...(changes["lbjw_settings"].newValue ?? {}) };
+    applyAllSettings();
+    if (settings.enabled && !wasEnabled) scan();
+  });
 
-  // ── Safe messaging ──────────────────────────────────────────────────────────
+  function badgeVisible(rating) {
+    if (!settings.enabled || !settings.showBadge) return false;
+    return !(settings.minRating > 0 && rating < settings.minRating);
+  }
+
+  function applyAllSettings() {
+    document.querySelectorAll(".kym-badge").forEach((badge) => {
+      badge.style.display = badgeVisible(parseFloat(badge.dataset.rating ?? "0")) ? "" : "none";
+    });
+    if (!settings.enabled || !settings.showHoverCard) removeHoverCard();
+  }
+
+  // ── Messaging ───────────────────────────────────────────────────────────
 
   async function msg(payload) {
     if (dead) return null;
     if (!chrome?.runtime?.id) { dead = true; return null; }
     try {
       return await chrome.runtime.sendMessage(payload);
-    } catch {
-      dead = true;
+    } catch (err) {
+      if (String(err?.message).includes("context invalidated")) dead = true;
       return null;
     }
   }
 
-  // ── Utilities ───────────────────────────────────────────────────────────────
+  // ── Utilities ───────────────────────────────────────────────────────────
 
-  const fmt  = (n) => {
+  const fmtCount = (n) => {
     if (!n || isNaN(n)) return "";
-    if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+    if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
     if (n >= 1e3) return Math.round(n / 1e3) + "K";
     return String(n);
   };
   const fmtR = (r) => Number(r).toFixed(2);
+  const tierOf = (r) => (r >= 4 ? "green" : r >= 3 ? "orange" : r >= 2 ? "amber" : "red");
   const esc  = (s) => String(s ?? "")
     .replace(/&/g, "&amp;").replace(/</g, "&lt;")
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -117,182 +108,324 @@ window.addEventListener("unhandledrejection", (event) => {
     return h;
   }
 
-  // ── JustWatch-specific: extract data from href ──────────────────────────────
-
-  /**
-   * Extracts the JustWatch movie slug from an anchor href.
-   * e.g. "/en/movie/race-2007" → "race-2007"
-   *      "/en/movie/avatar-fire-and-ash" → "avatar-fire-and-ash"
-   */
-  function extractJwSlug(anchor) {
-    const href = anchor.getAttribute("href") ?? "";
-    const m = href.match(/\/movie\/([^/?#\s]+)/);
-    return m ? m[1] : null;
+  /** Runs at most `max` async tasks at once. */
+  function limiter(max) {
+    let active = 0;
+    const queue = [];
+    const next = () => {
+      if (active >= max || !queue.length) return;
+      active++;
+      const { fn, resolve, reject } = queue.shift();
+      fn().then(resolve, reject).finally(() => { active--; next(); });
+    };
+    return (fn) => new Promise((resolve, reject) => { queue.push({ fn, resolve, reject }); next(); });
   }
 
+  // ── Title path parsing ──────────────────────────────────────────────────
+
   /**
-   * Extracts the release year embedded in the JustWatch slug.
-   * JustWatch appends the year to disambiguate same-name films:
-   *   "race-2007", "border-2018", "wanted-2009", etc.
-   * Returns { year, yearFromUrl: true } or { year: null, yearFromUrl: false }.
+   * Parses a JustWatch title link.
+   * "/in/movie/race-2007" → { path, segment: "movie", slug: "race-2007" }
+   * Only title pages (exactly locale/type/slug) qualify; seasons, providers,
+   * lists etc. return null.
    */
-  function extractYearFromSlug(jwSlug) {
-    if (!jwSlug) return { year: null, yearFromUrl: false };
-    const m = jwSlug.match(/-(\d{4})$/);
+  function parseTitlePath(anchor) {
+    let url;
+    try { url = new URL(anchor.href, location.href); } catch { return null; }
+    if (url.hostname !== location.hostname) return null;
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.length !== 3) return null;
+    const [, segment, slug] = parts;
+    if (TV_SEGMENTS.has(segment.toLowerCase())) return null;
+    return { path: `/${parts.join("/")}`, segment, slug };
+  }
+
+  function extractYearFromSlug(slug) {
+    const m = slug?.match(/-(\d{4})$/);
     if (m) {
       const yr = parseInt(m[1], 10);
-      if (yr >= 1900 && yr <= new Date().getFullYear() + 3) {
-        return { year: String(yr), yearFromUrl: true };
-      }
+      if (yr >= 1900 && yr <= new Date().getFullYear() + 3) return { year: String(yr), yearFromUrl: true };
     }
     return { year: null, yearFromUrl: false };
   }
 
-  /**
-   * Converts a JustWatch slug to a human-readable title.
-   * e.g. "spider-man-no-way-home" → "Spider-Man No Way Home"
-   *      "race-2007"              → "Race"  (year stripped)
-   */
   function slugToTitle(slug) {
-    if (!slug) return null;
-    // Strip trailing year
-    const withoutYear = slug.replace(/-\d{4}$/, "");
-    // Hyphens → spaces
-    return withoutYear
+    return slug
+      .replace(/-\d{4}$/, "")
       .split("-")
       .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
       .join(" ");
   }
 
-  // ── Title extraction ────────────────────────────────────────────────────────
+  function posterTitle(anchor) {
+    const alt = anchor.querySelector("img[alt]")?.alt?.trim();
+    return alt && alt.length > 1 && alt.length < 200 ? alt : null;
+  }
 
-  function extractTitle(anchor) {
-    // 1. img alt — most reliable on JustWatch (poster images always have alt)
-    const img = anchor.querySelector("img[alt]");
-    if (img?.alt && img.alt.trim().length > 1 && img.alt.trim().length < 200) {
-      return img.alt.trim();
-    }
+  // ── JustWatch title lookup (exact IDs) ──────────────────────────────────
 
-    // 2. aria-label
-    const aria = anchor.getAttribute("aria-label");
-    if (aria && aria.trim().length > 1 && aria.trim().length < 200) {
-      return aria.trim();
-    }
-
-    // 3. Heading elements inside the card
-    for (const sel of ["h1", "h2", "h3", "h4"]) {
-      const txt = anchor.querySelector(sel)?.textContent?.trim();
-      if (txt && txt.length > 1 && txt.length < 200) return txt;
-    }
-
-    // 4. span/div text content (JustWatch sometimes puts title in a span)
-    for (const sel of [".title", "[class*='title']", "span", "p"]) {
-      const txt = anchor.querySelector(sel)?.textContent?.trim();
-      if (txt && txt.length > 1 && txt.length < 120 && !txt.includes("\n")) {
-        return txt;
+  const JW_QUERY = `query LbjwTitle($path: String!) {
+    urlV2(fullPath: $path) {
+      node {
+        __typename
+        ... on Movie {
+          content(country: US, language: "en") {
+            title
+            originalTitle
+            originalReleaseYear
+            externalIds { tmdbId imdbId }
+          }
+        }
       }
     }
+  }`;
 
-    // 5. Derive from URL slug (always available, last resort)
-    const jwSlug = extractJwSlug(anchor);
-    return slugToTitle(jwSlug);
-  }
+  const jwLimit = limiter(4);
 
   /**
-   * Attempts to extract a year from surrounding tile content (NOT the URL).
-   * Used as supplemental year when the slug doesn't contain one.
+   * → { type: "Movie", tmdbId, imdbId, title, originalTitle, year }
+   * → { type: "Show" | other }    (not a movie: skip it)
+   * → null                        (API failed / unknown URL: use the fallback)
    */
-  function extractYearFromContent(anchor) {
-    // Check a few ancestor levels for a visible year
-    let el = anchor.parentElement;
-    for (let i = 0; i < 4 && el; i++) {
-      if (el.textContent && el.textContent.length < 1000) {
-        const m = el.textContent.match(/\b(19\d{2}|20[012]\d)\b/);
-        if (m) return m[0];
+  function resolveJwTitle(path) {
+    return jwLimit(async () => {
+      try {
+        const res = await fetch(JW_GRAPHQL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ operationName: "LbjwTitle", query: JW_QUERY, variables: { path } }),
+          credentials: "omit",
+        });
+        if (!res.ok) return null;
+        const json = await res.json();
+        const node = json?.data?.urlV2?.node;
+        if (!node) return null;
+        if (node.__typename !== "Movie") return { type: node.__typename };
+        const c = node.content ?? {};
+        return {
+          type:   "Movie",
+          tmdbId: c.externalIds?.tmdbId ?? null,
+          imdbId: c.externalIds?.imdbId ?? null,
+          title:  c.title ?? null,
+          originalTitle: c.originalTitle ?? null,
+          year:   c.originalReleaseYear ? String(c.originalReleaseYear) : null,
+        };
+      } catch {
+        return null;
       }
-      el = el.parentElement;
-    }
-    return null;
-  }
-
-  // ── Card detection ──────────────────────────────────────────────────────────
-
-  function findCards() {
-    // Target ONLY movie links — /tv-show/ is explicitly excluded
-    // JustWatch URLs: /en/movie/{slug}, /us/movie/{slug}, /in/movie/{slug}, etc.
-    return [...document.querySelectorAll('a[href*="/movie/"]')].filter((a) => {
-      if (a.hasAttribute(PROCESSED)) return false;
-
-      const r = a.getBoundingClientRect();
-      if (r.width < 50 || r.height < 70) return false; // skip tiny/invisible anchors
-
-      const aspectRatio = r.width / r.height;
-      if (aspectRatio > 2.5) return false; // skip wide banner-style elements
-
-      // Must contain an image (poster tile) or be big enough to be a card
-      const hasImage = !!a.querySelector("img");
-      if (!hasImage && r.height < 120) return false;
-
-      return true;
     });
   }
 
-  // ── Overflow fix: JustWatch clips card containers ───────────────────────────
+  // ── Rating lookup (deduplicated per title path) ─────────────────────────
 
-  function forceAncestorOverflow(el) {
-    let node = el;
-    for (let i = 0; i < 5 && node && node !== document.body; i++) {
-      const rect = node.getBoundingClientRect();
-      if (rect.width > window.innerWidth * 0.85) break; // don't touch full-width containers
-      const cs = window.getComputedStyle(node);
-      if (cs.overflow !== "visible") {
-        node.style.setProperty("overflow", "visible", "important");
+  const ratingByPath = new Map(); // path → Promise<data|null|undefined>
+  const failedAt = new Map();     // path → time of the last transient failure
+  const RETRY_AFTER_MS = 60_000;
+
+  // Resolves to the rating data, null (no rating to show), or undefined
+  // (transient failure, e.g. Letterboxd rate limiting: retried later).
+  function getRating(info, anchor) {
+    if (!ratingByPath.has(info.path)) {
+      const p = lookupRating(info, anchor).catch(() => undefined);
+      ratingByPath.set(info.path, p);
+      p.then((data) => { if (data === undefined) failedAt.set(info.path, Date.now()); });
+    }
+    return ratingByPath.get(info.path);
+  }
+
+  function retryDue(path) {
+    const t = failedAt.get(path);
+    if (t === undefined) return true;              // another tile already restarted it
+    if (Date.now() - t < RETRY_AFTER_MS) return false;
+    failedAt.delete(path);
+    ratingByPath.delete(path);
+    return true;
+  }
+
+  async function lookupRating(info, anchor) {
+    const cacheKey = `path:${info.path}`;
+
+    const cached = await msg({ type: "GET_CACHED", cacheKey });
+    if (cached?.hit) return cached.data;
+    if (dead) return undefined;
+
+    const jw = await resolveJwTitle(info.path);
+    if (jw && jw.type !== "Movie") return null; // a show / something else
+
+    // Without the API's answer, only trust links whose path says "movie"
+    if (!jw && info.segment.toLowerCase() !== "movie") return undefined;
+
+    const { year: slugYear, yearFromUrl } = extractYearFromSlug(info.slug);
+    const res = await msg({
+      type:   "GET_RATING",
+      cacheKey,
+      tmdbId: jw?.tmdbId ?? null,
+      imdbId: jw?.imdbId ?? null,
+      title:  jw?.title || posterTitle(anchor) || slugToTitle(info.slug),
+      originalTitle: jw?.originalTitle ?? null,
+      year:   jw?.year ?? slugYear,
+      yearFromUrl: jw?.year ? true : yearFromUrl,
+      jwSlug: info.slug,
+    });
+    if (!res?.success) return undefined; // network / rate-limit: retry later
+    return res.data;
+  }
+
+  // ── Tile discovery ──────────────────────────────────────────────────────
+
+  /** Returns the poster box of a tile link, or null if the link isn't a poster tile. */
+  function posterHostOf(anchor) {
+    const tp = anchor.querySelector(".title-poster");
+    if (tp) return tp;
+    // Fallback for layouts without .title-poster: the element wrapping the image
+    const pic = anchor.querySelector("picture") ?? anchor.querySelector("img");
+    return pic?.parentElement && pic.parentElement !== anchor ? pic.parentElement : null;
+  }
+
+  function candidateAnchors() {
+    const anchors = new Set();
+    document.querySelectorAll(".title-poster").forEach((tp) => {
+      const a = tp.closest("a[href]");
+      if (a) anchors.add(a);
+    });
+    document.querySelectorAll('a[href*="/movie/"] img').forEach((img) => {
+      const a = img.closest("a[href]");
+      if (a) anchors.add(a);
+    });
+    return anchors;
+  }
+
+  function scan() {
+    if (!settings.enabled || dead) return;
+
+    for (const anchor of candidateAnchors()) {
+      const host = posterHostOf(anchor);
+      if (!host) continue;
+      const info = parseTitlePath(anchor);
+      const current = host.dataset[KEY_ATTR];
+
+      if (!info) {
+        // Tile now shows something we don't rate (e.g. reused for a TV show)
+        if (current) clearHost(host);
+        continue;
       }
-      node = node.parentElement;
+
+      if (current === info.path && host.dataset.lbjwState === "failed") {
+        if (!retryDue(info.path)) continue;
+      } else if (current === info.path) {
+        // Already handled. JustWatch may have re-rendered the poster and
+        // dropped our badge: put it back from the in-memory result.
+        if (host.dataset.lbjwState === "done" && !host.querySelector(":scope > .kym-badge")) {
+          ratingByPath.get(info.path)?.then((data) => {
+            if (host.dataset[KEY_ATTR] === info.path) renderBadge(host, data);
+          });
+        }
+        continue;
+      }
+
+      // New tile, or a tile JustWatch re-used for a different title
+      clearHost(host);
+      host.dataset[KEY_ATTR] = info.path;
+      host.dataset.lbjwState = "pending";
+      io.observe(host);
     }
   }
 
-  // ── Badge injection ─────────────────────────────────────────────────────────
+  function clearHost(host) {
+    io.unobserve(host);
+    host.querySelector(":scope > .kym-badge")?.remove();
+    delete host.dataset[KEY_ATTR];
+    delete host.dataset.lbjwState;
+  }
 
-  function injectBadge(anchor, data) {
-    anchor.querySelector(".kym-badge")?.remove();
+  async function processHost(host) {
+    const anchor = host.closest("a[href]");
+    const info = anchor && parseTitlePath(anchor);
+    if (!info || host.dataset[KEY_ATTR] !== info.path) return;
 
-    const pos = window.getComputedStyle(anchor).position;
-    if (pos === "static") anchor.style.position = "relative";
+    host.dataset.lbjwState = "loading";
+    const data = await getRating(info, anchor);
+    if (host.dataset[KEY_ATTR] !== info.path) return; // tile changed meanwhile
 
-    forceAncestorOverflow(anchor);
+    if (data === undefined) {
+      host.dataset.lbjwState = "failed"; // scan() retries after RETRY_AFTER_MS
+      setTimeout(scheduleScan, RETRY_AFTER_MS + 1000);
+      return;
+    }
+    host.dataset.lbjwState = "done";
+    renderBadge(host, data);
+  }
 
-    const r    = data.rating;
-    const tier = r >= 4 ? "green" : r >= 3 ? "orange" : r >= 2 ? "amber" : "red";
+  // Process tiles as they approach the viewport
+  const io = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      io.unobserve(e.target);
+      if (settings.enabled) processHost(e.target);
+      else { delete e.target.dataset[KEY_ATTR]; delete e.target.dataset.lbjwState; }
+    }
+  }, { rootMargin: "400px 400px" });
+
+  // ── Badge + hover card ──────────────────────────────────────────────────
+
+  function renderBadge(host, data) {
+    host.querySelector(":scope > .kym-badge")?.remove();
+    if (!data || data.rating == null || isNaN(data.rating)) return;
+
+    if (getComputedStyle(host).position === "static") host.style.position = "relative";
 
     const badge = document.createElement("div");
-    badge.className = `kym-badge kym-badge-${tier}`;
+    badge.className = `kym-badge kym-badge-${tierOf(data.rating)}`;
     badge.textContent = fmtR(data.rating);
-    // Store rating as data attribute so applyRatingFilter can reference it
     badge.dataset.rating = String(data.rating);
-    // Apply current filter immediately
-    if (!settings.enabled || !settings.showBadge) {
-      badge.style.display = "none";
-    } else if (settings.minRating > 0 && data.rating < settings.minRating) {
-      badge.style.display = "none";
-    }
-    anchor.appendChild(badge);
+    badge.title = "Letterboxd rating: open on Letterboxd";
+    badge.setAttribute("role", "link");
+    if (!badgeVisible(data.rating)) badge.style.display = "none";
+
+    // The badge sits inside JustWatch's link: keep clicks from navigating JW
+    const swallow = (e) => { e.preventDefault(); e.stopPropagation(); };
+    badge.addEventListener("pointerdown", (e) => e.stopPropagation());
+    badge.addEventListener("click", (e) => {
+      swallow(e);
+      if (data.url) window.open(data.url, "_blank", "noopener,noreferrer");
+    });
+
+    badge.addEventListener("mouseenter", () => showHoverCard(badge, data));
+    badge.addEventListener("mouseleave", scheduleHoverCardRemoval);
+
+    host.appendChild(badge);
   }
 
-  function injectHoverCard(anchor, title, data) {
-    const badge = anchor.querySelector(".kym-badge");
-    if (!badge) return;
+  let hoverCard = null;
+  let hoverTimer = null;
 
-    const count = fmt(data.ratingCount);
-    const year  = data.year ?? "";
-    const r     = data.rating;
-    const tier  = r >= 4 ? "green" : r >= 3 ? "orange" : r >= 2 ? "amber" : "red";
+  function removeHoverCard() {
+    clearTimeout(hoverTimer);
+    hoverCard?.remove();
+    hoverCard = null;
+  }
 
-    const html = `
+  function scheduleHoverCardRemoval() {
+    clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(() => {
+      if (hoverCard && !hoverCard.matches(":hover")) removeHoverCard();
+    }, 200);
+  }
+
+  function showHoverCard(badge, data) {
+    if (!settings.enabled || !settings.showHoverCard) return;
+    removeHoverCard();
+
+    const count = fmtCount(data.ratingCount);
+    const tier  = tierOf(data.rating);
+
+    const hc = document.createElement("div");
+    hc.className = "kym-hover-card";
+    hc.innerHTML = `
       <a class="kym-hc-inner" href="${esc(data.url)}" target="_blank" rel="noopener noreferrer">
         <div class="kym-hc-header">
-          <span class="kym-hc-title">${esc(title)}</span>
-          ${year ? `<span class="kym-hc-year">${esc(year)}</span>` : ""}
+          <span class="kym-hc-title">${esc(data.title ?? "")}</span>
+          ${data.year ? `<span class="kym-hc-year">${esc(data.year)}</span>` : ""}
         </div>
         <div class="kym-hc-stats-row">
           <div class="kym-hc-stars">${starBar(data.rating)}</div>
@@ -300,158 +433,52 @@ window.addEventListener("unhandledrejection", (event) => {
           ${count ? `<span class="kym-hc-count">${count} ratings</span>` : ""}
         </div>
         <div class="kym-hc-footer">View on Letterboxd ↗</div>
-      </a>
-    `;
+      </a>`;
+    document.body.appendChild(hc);
+    hoverCard = hc;
 
-    badge._kymHoverHTML = html;
-    badge.style.pointerEvents = "auto";
-    badge.style.cursor = "pointer";
+    // Above the badge, or below it when there's no room (e.g. under the header)
+    const b = badge.getBoundingClientRect();
+    const r = hc.getBoundingClientRect();
+    const gap = 8;
+    let top = b.top - r.height - gap;
+    if (top < gap) top = b.bottom + gap;
+    let left = b.right - r.width;
+    left = Math.min(Math.max(gap, left), window.innerWidth - r.width - gap);
+    hc.style.top  = `${top}px`;
+    hc.style.left = `${left}px`;
+    requestAnimationFrame(() => hc.classList.add("kym-hover-card-visible"));
 
-    badge.addEventListener("mouseenter", () => {
-      // Check at event-time so toggling in popup takes effect immediately
-      if (!settings.enabled || !settings.showHoverCard) return;
+    hc.addEventListener("mouseleave", scheduleHoverCardRemoval);
+  }
 
-      document.querySelector(".kym-hover-card")?.remove();
+  window.addEventListener("scroll", removeHoverCard, { passive: true, capture: true });
 
-      const hc = document.createElement("div");
-      hc.className = "kym-hover-card kym-hover-card-visible";
-      hc.innerHTML = badge._kymHoverHTML;
-      document.body.appendChild(hc);
+  // ── Observe the SPA ─────────────────────────────────────────────────────
 
-      // Position the hover card above the badge
-      const rect = badge.getBoundingClientRect();
-      hc.style.position = "fixed";
-      hc.style.zIndex = "2147483647";
+  let scanTimer = null;
+  const scheduleScan = () => {
+    clearTimeout(scanTimer);
+    scanTimer = setTimeout(scan, 250);
+  };
 
-      // After appending, measure card width to prevent off-screen overflow
-      const hcRect = hc.getBoundingClientRect();
-      let left = rect.left;
-      if (left + hcRect.width > window.innerWidth - 8) {
-        left = window.innerWidth - hcRect.width - 8;
+  new MutationObserver((mutations) => {
+    // Ignore mutations caused only by our own badges
+    for (const m of mutations) {
+      if (m.type === "attributes") { scheduleScan(); return; }
+      for (const n of m.addedNodes) {
+        if (!(n instanceof Element) || !n.classList.contains("kym-badge")) { scheduleScan(); return; }
       }
-      hc.style.left = `${Math.max(8, left)}px`;
-      hc.style.bottom = `${window.innerHeight - rect.top + 8}px`;
-
-      hc.addEventListener("mouseenter", () => { hc._hovering = true; });
-      hc.addEventListener("mouseleave", () => {
-        hc._hovering = false;
-        setTimeout(() => { if (!hc._hovering) hc.remove(); }, 150);
-      });
-    });
-
-    badge.addEventListener("mouseleave", () => {
-      setTimeout(() => {
-        const hc = document.querySelector(".kym-hover-card");
-        if (hc && !hc._hovering) hc.remove();
-      }, 250);
-    });
-  }
-
-  // ── Processing pipeline ─────────────────────────────────────────────────────
-
-  async function processCard(anchor) {
-    if (anchor.hasAttribute(PROCESSED)) return;
-    if (!settings.enabled) return; // Don't process while extension is disabled
-    anchor.setAttribute(PROCESSED, "true");
-
-    // ── Extract all data upfront from the JustWatch tile ──────────────────
-    const jwSlug = extractJwSlug(anchor);
-    if (!jwSlug) {
-      anchor.setAttribute(PROCESSED, "no-slug");
-      return;
-    }
-
-    const title = extractTitle(anchor);
-    if (!title) {
-      anchor.setAttribute(PROCESSED, "no-title");
-      return;
-    }
-
-    // Year: prefer URL slug (e.g. "race-2007" → 2007, reliable)
-    // Fall back to content text if slug has no year
-    const { year: yearFromSlug, yearFromUrl } = extractYearFromSlug(jwSlug);
-    const year = yearFromSlug ?? extractYearFromContent(anchor);
-
-    // Use jwSlug as dedup key — multiple tiles for the same film will share
-    // a request rather than each firing independently
-    const dedupKey = jwSlug;
-
-    if (inFlight.has(dedupKey)) {
-      try {
-        const data = await inFlight.get(dedupKey);
-        if (data) {
-          injectBadge(anchor, data);
-          injectHoverCard(anchor, title, data);
-        }
-      } catch { /* ignore */ }
-      return;
-    }
-
-    const promise = msg({
-      type: "GET_RATING",
-      title,
-      year,
-      jwSlug,
-      yearFromUrl,
-    })
-      .then((res) => (res?.success ? res.data : null))
-      .catch(() => null);
-
-    inFlight.set(dedupKey, promise);
-    const data = await promise;
-    setTimeout(() => inFlight.delete(dedupKey), 30_000);
-
-    if (data) {
-      injectBadge(anchor, data);
-      injectHoverCard(anchor, title, data);
-    }
-  }
-
-  // ── Observers ───────────────────────────────────────────────────────────────
-
-  // IntersectionObserver: fires when tiles scroll into view
-  const intObs = new IntersectionObserver(
-    (entries) => {
-      entries
-        .filter((e) => e.isIntersecting)
-        .map((e) => e.target)
-        .filter((el) => !el.hasAttribute(PROCESSED))
-        .forEach((el) => processCard(el));
-    },
-    { rootMargin: "300px 0px", threshold: 0.05 }
-  );
-
-  function scan() {
-    const cards = findCards();
-    cards.forEach((c) => {
-      const r = c.getBoundingClientRect();
-      // Process immediately if near the viewport; otherwise observe
-      if (r.top < window.innerHeight + 300 && r.bottom > -300) {
-        processCard(c);
-      } else {
-        intObs.observe(c);
+      for (const n of m.removedNodes) {
+        if (!(n instanceof Element) || !n.classList.contains("kym-badge")) { scheduleScan(); return; }
       }
-    });
-  }
+    }
+  }).observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["href"], // JustWatch re-uses tiles and just swaps the link
+  });
 
-  // MutationObserver: catches dynamically added tiles (infinite scroll, SPA navigation)
-  let muTimer = null;
-  new MutationObserver(() => {
-    clearTimeout(muTimer);
-    muTimer = setTimeout(scan, 400);
-  }).observe(document.body, { childList: true, subtree: true });
-
-  // Scroll fallback
-  let scrollTimer = null;
-  window.addEventListener("scroll", () => {
-    clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(scan, 300);
-  }, { passive: true });
-
-  // Initial scans — JustWatch is a React SPA, give it time to render
-  setTimeout(scan, 800);
-  setTimeout(scan, 2000);
-  setTimeout(scan, 4000);
-
-  console.log("[LB-JW] Letterboxd Ratings for JustWatch loaded ✓");
+  scan();
 })();
